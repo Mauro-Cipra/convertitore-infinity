@@ -29,7 +29,10 @@ def numero_data_sdi(testo):
     if not m:
         return None, None
     codice, g, mese, anno = m.groups()
-    numero = re.findall(r"\d+", codice)[-1]           # '1/276' -> '276'
+    gruppi = re.findall(r"\d+", codice)
+    if len(gruppi) > 1:                               # '000828/2026' -> scarta l'anno
+        gruppi = [g for g in gruppi if g not in (anno, anno[-2:])] or gruppi
+    numero = gruppi[-1]                               # '1/276' -> '276'
     if numero.startswith(anno) and len(numero) > 4:   # '20260001151' -> '0001151'
         numero = numero[4:]
     return (numero.lstrip("0") or "0"), f"{g}/{mese}/{anno}"
@@ -417,41 +420,62 @@ def righe_da_testo(testo_completo, avvisi):
                 ultimo_veicolo = dati_csv[-1][2]
                 dati_csv.append([num_fattura, data_fattura, ultimo_veicolo, "", "2,00", "0,00", "0,00", "", "0,00"])
 
-    # --- LOGICA 3: AGENZIA FERRARO ---
+    # --- LOGICA 3: AGENZIA FERRARO (regime forfettario) ---
+    # Ogni pratica inizia con una riga "Ns. Prot. ..." e contiene "Targato XX000XX".
+    # Le righe sono classificate dalla colonna %IVA: N2.2 = onorario, N1 = spese Art.15.
+    # La marca da bollo finale (2,00) va su una riga a parte assegnata all'ultima targa.
     elif "FERRARO" in testo_norm or "RSSFCN" in testo_norm:
-        num_fattura_match = re.search(r"Numero documento.*?(\d+)(?:/|\s)", testo_completo, re.IGNORECASE | re.DOTALL)
-        data_fattura_match = re.search(r"Data documento.*?(\d{2}[-/]\d{2}[-/]\d{4})", testo_completo, re.IGNORECASE | re.DOTALL)
-        targa_match = re.search(r"Targato\s+([A-Z0-9]+)", testo_completo, re.IGNORECASE)
-        telaio_match = re.search(r"Telaio\s+([A-Z0-9]+)", testo_completo, re.IGNORECASE)
+        num_fattura, data_fattura = numero_data_sdi(testo_completo)
+        num_fattura = num_fattura or "000"
+        data_fattura = data_fattura or "01/01/2026"
 
-        num_fattura = num_fattura_match.group(1).lstrip('0') if num_fattura_match else "000"
-        data_fattura = data_fattura_match.group(1).replace('-', '/') if data_fattura_match else "01/01/2026"
-        targa = targa_match.group(1) if targa_match else ""
-        telaio = telaio_match.group(1) if telaio_match else ""
+        linee = []
+        for l in testo_completo.splitlines():
+            if l.strip().upper().startswith("RIEPILOGHI IVA"):
+                break
+            linee.append(l.strip())
 
-        onorario = 0.0
-        spese_a15 = 0.0
-        bollo = 0.0
+        # divide in pratiche: una nuova pratica a ogni "Ns. Prot."
+        pratiche_f = []
+        for l in linee:
+            if re.match(r"N[sS]\.?\s*Prot\.?", l) or not pratiche_f:
+                pratiche_f.append([])
+            pratiche_f[-1].append(l)
 
-        for riga in testo_completo.split('\n'):
-            numeri = re.findall(r'(\d+[\,\.]\d{2})', riga)
-            if not numeri:
-                continue
-            importo = float(numeri[-1].replace(',', '.'))
+        veicoli_f, bollo_f = [], Decimal("0")
+        for blocco in pratiche_f:
+            testo_blocco = " ".join(blocco)
+            t = re.search(r"Targat[oa]\s*:?\s*([A-Z]{2}\s?\d{3}\s?[A-Z]{2}|[A-Z0-9]{5,8})\b", testo_blocco, re.IGNORECASE)
+            vin = RE_VIN_UNIV.search(testo_blocco.upper())
+            v = {"targa": t.group(1).replace(" ", "").upper() if t else "",
+                 "telaio": vin.group(1) if vin else "",
+                 "onorario": Decimal("0"), "esente": Decimal("0")}
+            for l in blocco:
+                m = RE_RIGA_UNIV.match(l)
+                if not m:
+                    continue
+                desc, aliq, importo = m.group(1).upper(), m.group(4), dec(m.group(5))
+                if "MARCA DA BOLLO" in desc and importo == Decimal("2.00"):
+                    bollo_f += importo
+                elif aliq.startswith("N2") or "ONORARIO" in desc:
+                    v["onorario"] += importo
+                else:
+                    v["esente"] += importo
+            if v["onorario"] or v["esente"]:
+                if not v["targa"]:
+                    avvisi.append("pratica senza targa: completala a mano")
+                veicoli_f.append(v)
 
-            if "NOSTRO ONORARIO" in riga.upper() or "ONORARIO" in riga.upper():
-                onorario += importo
-            elif "MARCA DA BOLLO" in riga.upper():
-                bollo += importo
-            elif any(kw in riga.upper() for kw in ["D.T.T.", "P.R.A.", "PAGOPA", "IMMATRICOLAZIONE", "EMOLUMENTI", "COMMISSIONI"]):
-                spese_a15 += importo
-
-        if onorario > 0:
-            dati_csv.append([num_fattura, data_fattura, targa, telaio, "0,00", f"{onorario:.2f}".replace('.', ','), "0,00", "N2.2", f"{onorario:.2f}".replace('.', ',')])
-        if spese_a15 > 0:
-            dati_csv.append([num_fattura, data_fattura, targa, telaio, f"{spese_a15:.2f}".replace('.', ','), "0,00", "0,00", "", "0,00"])
-        if bollo > 0:
-            dati_csv.append([num_fattura, data_fattura, targa, telaio, f"{bollo:.2f}".replace('.', ','), "0,00", "0,00", "", "0,00"])
+        for v in veicoli_f:
+            if v["onorario"] > 0:
+                dati_csv.append([num_fattura, data_fattura, v["targa"], v["telaio"], "0,00",
+                                 fmt_eur(v["onorario"]), "0,00", "N2.2", fmt_eur(v["onorario"])])
+            if v["esente"] > 0:
+                dati_csv.append([num_fattura, data_fattura, v["targa"], v["telaio"],
+                                 fmt_eur(v["esente"]), "0,00", "0,00", "", "0,00"])
+        if bollo_f > 0 and veicoli_f:
+            dati_csv.append([num_fattura, data_fattura, veicoli_f[-1]["targa"], veicoli_f[-1]["telaio"],
+                             fmt_eur(bollo_f), "0,00", "0,00", "", "0,00"])
 
     # --- LOGICA 4: DI LECCE MASSIMILIANO ---
     elif "DILECCEMASSIMILIANO" in testo_norm or "DLCMSM" in testo_norm:
