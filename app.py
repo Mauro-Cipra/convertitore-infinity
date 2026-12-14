@@ -50,6 +50,12 @@ def pratiche_sdi(testo):
     bollo = Decimal("0")
     ultima_riga = None          # ultima riga articolo letta (candidata a 'testata' della prossima pratica)
     attesa_telaio = False
+    # Di solito i riferimenti sono "Prat." e poi "Targa". A volte l'ordine è invertito
+    # ("Targa" della pratica successiva PRIMA del suo "Prat."): in quel caso la targa
+    # trovata quando la pratica corrente ne ha già una viene tenuta in sospeso e
+    # assegnata alla pratica che inizia subito dopo.
+    targa_sospesa = None        # {"targa", "telaio"} in attesa della prossima "Prat."
+    destinazione = None         # dove scrivere il telaio che arriva sulla riga seguente
     for i, l in enumerate(linee):
         if l.upper().startswith("RIEPILOGHI IVA"):
             break
@@ -59,22 +65,33 @@ def pratiche_sdi(testo):
             if ultima_riga is not None and pratiche:
                 pratiche[-1]["_righe"].remove(ultima_riga)
             nuova["_righe"] = [ultima_riga] if ultima_riga is not None else []
+            if targa_sospesa:
+                nuova["targa"], nuova["telaio"] = targa_sospesa["targa"], targa_sospesa["telaio"]
+                if destinazione is targa_sospesa:
+                    destinazione = nuova
+                targa_sospesa = None
             pratiche.append(nuova)
             ultima_riga = None
             continue
         m = RE_TARGA_SDI.search(l)
         if m and pratiche:
-            pratiche[-1]["targa"] = m.group(1).upper()
+            if pratiche[-1]["targa"]:
+                # la pratica corrente ha già la sua targa: questa è della pratica successiva
+                targa_sospesa = {"targa": m.group(1).upper(), "telaio": ""}
+                destinazione = targa_sospesa
+            else:
+                pratiche[-1]["targa"] = m.group(1).upper()
+                destinazione = pratiche[-1]
             t = RE_TELAIO.search(l[m.end():])
             if t:
-                pratiche[-1]["telaio"] = t.group(1)
+                destinazione["telaio"] = t.group(1)
             else:
                 attesa_telaio = True
             continue
-        if attesa_telaio and pratiche:
+        if attesa_telaio and destinazione is not None:
             t = RE_TELAIO.search(l)
             if t:
-                pratiche[-1]["telaio"] = t.group(1)
+                destinazione["telaio"] = t.group(1)
                 attesa_telaio = False
                 continue
         m = RE_RIGA_ARTICOLO.match(l)
@@ -90,6 +107,8 @@ def pratiche_sdi(testo):
             elif ultima_riga is not None:
                 avvisi.append(f"Riga senza pratica ignorata: {ultima_riga[0]}")
             ultima_riga = riga
+    if targa_sospesa:
+        avvisi.append(f"Targa {targa_sospesa['targa']} trovata senza pratica: verificala a mano")
     for p in pratiche:
         for desc, aliq, tot in p.pop("_righe"):
             (p["esente"] if aliq.startswith("N") else p["imponibile"]).append(tot)
